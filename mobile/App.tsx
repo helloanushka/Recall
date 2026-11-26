@@ -6,6 +6,7 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { useAppFonts } from "./src/theme/useAppFonts";
 import TabNavigator from "./src/navigation/TabNavigator";
 import AddMemoryScreen from "./src/screens/AddMemoryScreen";
+import EditMemoryScreen from "./src/screens/EditMemoryScreen";
 import MemoryDetailScreen from "./src/screens/MemoryDetailScreen";
 import type { RootStackParamList } from "./src/navigation/types";
 
@@ -35,6 +36,7 @@ export default function App() {
       >
         <Stack.Screen name="Main" component={TabNavigator} />
         <Stack.Screen name="AddMemory" component={AddMemoryScreen} />
+        <Stack.Screen name="EditMemory" component={EditMemoryScreen} />
         <Stack.Screen
           name="MemoryDetail"
           component={MemoryDetailScreen}

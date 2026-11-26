@@ -19,11 +19,13 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
+import { API_BASE_URL } from "../config";
+import { isValidMemoryDate } from "../utils/formatDate";
+import { parseLabels } from "../utils/labels";
 import type { RootStackParamList } from "../navigation/types";
 
 type Props = NativeStackScreenProps<RootStackParamList, "AddMemory">;
 
-const API_BASE_URL = "http://192.168.1.8:8000";
 const MAX_PHOTOS = 5;
 
 export default function AddMemoryScreen({ navigation }: Props) {
@@ -34,6 +36,9 @@ export default function AddMemoryScreen({ navigation }: Props) {
     new Date().toISOString().slice(0, 10)
   );
   const [location, setLocation] = useState("");
+  const [people, setPeople] = useState("");
+  const [feelings, setFeelings] = useState("");
+  const [tags, setTags] = useState("");
   const [saving, setSaving] = useState(false);
 
   async function choosePhotos() {
@@ -96,10 +101,10 @@ export default function AddMemoryScreen({ navigation }: Props) {
       return;
     }
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    if (!isValidMemoryDate(date)) {
       Alert.alert(
         "Invalid date",
-        "Please enter the date in YYYY-MM-DD format."
+        "Please enter a real date in YYYY-MM-DD format."
       );
       return;
     }
@@ -115,6 +120,16 @@ export default function AddMemoryScreen({ navigation }: Props) {
       formData.append("story", story.trim());
       formData.append("memory_date", date);
       formData.append("location", location.trim());
+
+      parseLabels(people).forEach((name) =>
+        formData.append("people", name)
+      );
+      parseLabels(feelings).forEach((name) =>
+        formData.append("feelings", name)
+      );
+      parseLabels(tags).forEach((name) =>
+        formData.append("tags", name)
+      );
 
       photos.forEach((photo) => {
         const file = new File(photo.uri);
@@ -354,6 +369,59 @@ export default function AddMemoryScreen({ navigation }: Props) {
         </View>
       </View>
 
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>WHO WAS THERE? (OPTIONAL)</Text>
+
+        <TextInput
+          value={people}
+          onChangeText={setPeople}
+          placeholder="Asha, Rohan, Mum"
+          placeholderTextColor="#B5A5AF"
+          style={styles.input}
+          editable={!saving}
+          autoCapitalize="words"
+        />
+
+        <Text style={styles.labelHint}>
+          Separate names with commas.
+        </Text>
+      </View>
+
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>HOW DID IT FEEL? (OPTIONAL)</Text>
+
+        <TextInput
+          value={feelings}
+          onChangeText={setFeelings}
+          placeholder="Joyful, nostalgic, peaceful"
+          placeholderTextColor="#B5A5AF"
+          style={styles.input}
+          editable={!saving}
+        />
+
+        <Text style={styles.labelHint}>
+          A few words for the mood of the day.
+        </Text>
+      </View>
+
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>TAGS (OPTIONAL)</Text>
+
+        <TextInput
+          value={tags}
+          onChangeText={setTags}
+          placeholder="travel, monsoon, home"
+          placeholderTextColor="#B5A5AF"
+          style={styles.input}
+          editable={!saving}
+          autoCapitalize="none"
+        />
+
+        <Text style={styles.labelHint}>
+          Small labels that help you find this memory later.
+        </Text>
+      </View>
+
       <Pressable
         onPress={handleSave}
         disabled={saving}
@@ -538,6 +606,12 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontFamily: "DMSans_400Regular",
     fontSize: 15,
+  },
+  labelHint: {
+    ...typography.caption,
+    color: colors.textSecondary,
+    fontSize: 11,
+    marginTop: 7,
   },
   storyInput: {
     minHeight: 125,

@@ -8,7 +8,7 @@ import boto3
 import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from botocore.exceptions import ClientError
 
 
@@ -68,12 +68,399 @@ def get_bucket_name():
     return bucket
 
 
+# Presigned photo URLs
+# Photos stay private in S3. The app receives short-lived signed URLs instead.
+try:
+    PRESIGNED_URL_EXPIRY_SECONDS = int(
+        os.getenv("PRESIGNED_URL_EXPIRY_SECONDS", "900")
+    )
+except ValueError:
+    PRESIGNED_URL_EXPIRY_SECONDS = 900
+
+
+def presign_photo_url(s3_client, bucket, s3_key):
+    """Return a short-lived URL for a private photo, or None if signing fails."""
+    if s3_client is None or not bucket or not s3_key:
+        return None
+
+    try:
+        return s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": s3_key},
+            ExpiresIn=PRESIGNED_URL_EXPIRY_SECONDS,
+        )
+    except Exception as error:
+        print("PRESIGN PHOTO URL ERROR:", repr(error))
+        return None
+
+
+def photo_to_response(
+    photo_id,
+    s3_key,
+    file_name,
+    content_type,
+    sort_order,
+    s3_client,
+    bucket,
+):
+    """Build the public photo shape. The raw S3 key is never sent to clients."""
+    return {
+        "id": photo_id,
+        "url": presign_photo_url(s3_client, bucket, s3_key),
+        "file_name": file_name,
+        "content_type": content_type,
+        "sort_order": sort_order,
+    }
+
+
+def get_signing_context():
+    """Return (s3_client, bucket) or (None, None) without breaking the request."""
+    try:
+        return get_s3_client(), get_bucket_name()
+    except Exception as error:
+        print("S3 CLIENT ERROR (photo URLs will be null):", repr(error))
+        return None, None
+
+
+def fetch_memory_row(cursor, memory_id):
+    cursor.execute(
+        """
+        SELECT id, title, story, memory_date, location
+        FROM memories
+        WHERE id = %s
+        """,
+        (memory_id,),
+    )
+
+    return cursor.fetchone()
+
+
+def fetch_photo_rows(cursor, memory_id):
+    cursor.execute(
+        """
+        SELECT id, s3_key, file_name, content_type, sort_order
+        FROM memory_photos
+        WHERE memory_id = %s
+        ORDER BY sort_order ASC, id ASC
+        """,
+        (memory_id,),
+    )
+
+    return cursor.fetchall()
+
+
+def labels_to_response(people, feelings, tags):
+    return {
+        "people": [{"id": row[0], "name": row[1]} for row in people],
+        "feelings": [{"id": row[0], "name": row[1]} for row in feelings],
+        "tags": [{"id": row[0], "name": row[1]} for row in tags],
+    }
+
+
+def build_memory_response(
+    memory_row,
+    photo_rows,
+    people=None,
+    feelings=None,
+    tags=None,
+):
+    s3, bucket = get_signing_context()
+
+    return {
+        "id": memory_row[0],
+        "title": memory_row[1],
+        "story": memory_row[2],
+        "memory_date": memory_row[3],
+        "location": memory_row[4],
+        "photos": [
+            photo_to_response(
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                s3,
+                bucket,
+            )
+            for row in photo_rows
+        ],
+        **labels_to_response(people or [], feelings or [], tags or []),
+    }
+
+
+def validate_photo(photo):
+    if photo.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported photo type: {photo.content_type}"
+        )
+
+
+def store_photo(s3, bucket, memory_id, photo, sort_order, cursor, uploaded_keys):
+    """Upload one photo to S3 and record it. Raises HTTPException on bad input."""
+    image_bytes = photo.file.read(MAX_PHOTO_SIZE + 1)
+
+    if not image_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="One of the selected photos is empty."
+        )
+
+    if len(image_bytes) > MAX_PHOTO_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail="Each photo must be 10 MB or smaller."
+        )
+
+    extension = ALLOWED_IMAGE_TYPES[photo.content_type]
+    s3_key = f"memories/{memory_id}/{uuid.uuid4().hex}{extension}"
+
+    s3.put_object(
+        Bucket=bucket,
+        Key=s3_key,
+        Body=image_bytes,
+        ContentType=photo.content_type,
+    )
+
+    # Record the key before the insert so cleanup can remove it if the insert fails.
+    uploaded_keys.append(s3_key)
+
+    cursor.execute(
+        """
+        INSERT INTO memory_photos
+        (memory_id, s3_key, file_name, content_type, sort_order)
+        VALUES (%s, %s, %s, %s, %s)
+        RETURNING id, s3_key, file_name, content_type, sort_order
+        """,
+        (
+            memory_id,
+            s3_key,
+            photo.filename,
+            photo.content_type,
+            sort_order,
+        ),
+    )
+
+    return cursor.fetchone()
+
+
+def delete_uploaded_keys(keys):
+    """Best-effort S3 cleanup. Never raises."""
+    if not keys:
+        return
+
+    try:
+        s3 = get_s3_client()
+        bucket = get_bucket_name()
+
+        for key in keys:
+            try:
+                s3.delete_object(Bucket=bucket, Key=key)
+            except Exception as error:
+                print("S3 DELETE ERROR:", repr(error))
+    except Exception as error:
+        print("S3 CLIENT ERROR (cleanup skipped):", repr(error))
+
+
+def clean_names(values):
+    """Trim, drop blanks and remove case-insensitive duplicates, keeping order."""
+    cleaned = []
+    seen = set()
+
+    for value in values or []:
+        name = (value or "").strip()
+
+        if not name:
+            continue
+
+        key = name.lower()
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        cleaned.append(name)
+
+    return cleaned
+
+
+def get_or_create_person(cursor, name):
+    cursor.execute(
+        "INSERT INTO people (name) VALUES (%s) ON CONFLICT DO NOTHING",
+        (name,),
+    )
+    cursor.execute(
+        "SELECT id FROM people WHERE lower(name) = lower(%s)",
+        (name,),
+    )
+
+    return cursor.fetchone()[0]
+
+
+def get_or_create_tag(cursor, name, kind):
+    cursor.execute(
+        "INSERT INTO tags (name, kind) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+        (name, kind),
+    )
+    cursor.execute(
+        "SELECT id FROM tags WHERE kind = %s AND lower(name) = lower(%s)",
+        (kind, name),
+    )
+
+    return cursor.fetchone()[0]
+
+
+def replace_memory_people(cursor, memory_id, names):
+    cursor.execute(
+        "DELETE FROM memory_people WHERE memory_id = %s",
+        (memory_id,),
+    )
+
+    for name in clean_names(names):
+        person_id = get_or_create_person(cursor, name)
+
+        cursor.execute(
+            """
+            INSERT INTO memory_people (memory_id, person_id)
+            VALUES (%s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            (memory_id, person_id),
+        )
+
+
+def replace_memory_tags(cursor, memory_id, names, kind):
+    cursor.execute(
+        """
+        DELETE FROM memory_tags
+        WHERE memory_id = %s
+          AND tag_id IN (SELECT id FROM tags WHERE kind = %s)
+        """,
+        (memory_id, kind),
+    )
+
+    for name in clean_names(names):
+        tag_id = get_or_create_tag(cursor, name, kind)
+
+        cursor.execute(
+            """
+            INSERT INTO memory_tags (memory_id, tag_id)
+            VALUES (%s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            (memory_id, tag_id),
+        )
+
+
+def fetch_memory_people(cursor, memory_id):
+    cursor.execute(
+        """
+        SELECT p.id, p.name
+        FROM memory_people mp
+        JOIN people p ON p.id = mp.person_id
+        WHERE mp.memory_id = %s
+        ORDER BY lower(p.name)
+        """,
+        (memory_id,),
+    )
+
+    return cursor.fetchall()
+
+
+def fetch_memory_tags(cursor, memory_id, kind):
+    cursor.execute(
+        """
+        SELECT t.id, t.name
+        FROM memory_tags mt
+        JOIN tags t ON t.id = mt.tag_id
+        WHERE mt.memory_id = %s AND t.kind = %s
+        ORDER BY lower(t.name)
+        """,
+        (memory_id, kind),
+    )
+
+    return cursor.fetchall()
+
+
+def fetch_labels(cursor, memory_id):
+    return (
+        fetch_memory_people(cursor, memory_id),
+        fetch_memory_tags(cursor, memory_id, "feeling"),
+        fetch_memory_tags(cursor, memory_id, "tag"),
+    )
+
+
+def fetch_people_by_memory(cursor, memory_ids):
+    if not memory_ids:
+        return {}
+
+    cursor.execute(
+        """
+        SELECT mp.memory_id, p.id, p.name
+        FROM memory_people mp
+        JOIN people p ON p.id = mp.person_id
+        WHERE mp.memory_id = ANY(%s)
+        ORDER BY lower(p.name)
+        """,
+        (memory_ids,),
+    )
+
+    grouped = {}
+
+    for memory_id, person_id, name in cursor.fetchall():
+        grouped.setdefault(memory_id, []).append(
+            {"id": person_id, "name": name}
+        )
+
+    return grouped
+
+
+def fetch_tags_by_memory(cursor, memory_ids):
+    if not memory_ids:
+        return {}
+
+    cursor.execute(
+        """
+        SELECT mt.memory_id, t.id, t.name, t.kind
+        FROM memory_tags mt
+        JOIN tags t ON t.id = mt.tag_id
+        WHERE mt.memory_id = ANY(%s)
+        ORDER BY lower(t.name)
+        """,
+        (memory_ids,),
+    )
+
+    grouped = {}
+
+    for memory_id, tag_id, name, kind in cursor.fetchall():
+        bucket = grouped.setdefault(
+            memory_id, {"feelings": [], "tags": []}
+        )
+        key = "feelings" if kind == "feeling" else "tags"
+        bucket[key].append({"id": tag_id, "name": name})
+
+    return grouped
+
+
 # Request data structure for the existing JSON endpoint
 class MemoryCreate(BaseModel):
     title: str
     story: str | None = None
     memory_date: date
     location: str | None = None
+    people: list[str] = Field(default_factory=list)
+    feelings: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+
+class MemoryUpdate(BaseModel):
+    title: str | None = None
+    story: str | None = None
+    memory_date: date | None = None
+    location: str | None = None
+    people: list[str] | None = None
+    feelings: list[str] | None = None
+    tags: list[str] | None = None
 
 
 # 1. Basic API health check
@@ -111,6 +498,12 @@ def database_health_check():
 # 3. Create a new memory using the existing JSON endpoint
 @app.post("/memories")
 def create_memory(memory: MemoryCreate):
+    if not memory.title.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Memory title cannot be empty."
+        )
+
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
@@ -122,22 +515,32 @@ def create_memory(memory: MemoryCreate):
                     RETURNING id, title, story, memory_date, location
                     """,
                     (
-                        memory.title,
-                        memory.story,
+                        memory.title.strip(),
+                        memory.story.strip() if memory.story else None,
                         memory.memory_date,
-                        memory.location,
+                        memory.location.strip() if memory.location else None,
                     ),
                 )
 
                 saved_memory = cursor.fetchone()
+                memory_id = saved_memory[0]
 
-        return {
-            "id": saved_memory[0],
-            "title": saved_memory[1],
-            "story": saved_memory[2],
-            "memory_date": saved_memory[3],
-            "location": saved_memory[4],
-        }
+                replace_memory_people(cursor, memory_id, memory.people)
+                replace_memory_tags(cursor, memory_id, memory.feelings, "feeling")
+                replace_memory_tags(cursor, memory_id, memory.tags, "tag")
+
+                people, feelings, tags = fetch_labels(cursor, memory_id)
+
+        return build_memory_response(
+            saved_memory,
+            [],
+            people,
+            feelings,
+            tags,
+        )
+
+    except HTTPException:
+        raise
 
     except Exception as error:
         print("CREATE MEMORY ERROR:", repr(error))
@@ -154,6 +557,9 @@ def create_memory_with_photos(
     story: str | None = Form(default=None),
     memory_date: date = Form(...),
     location: str | None = Form(default=None),
+    people: list[str] = Form(default=[]),
+    feelings: list[str] = Form(default=[]),
+    tags: list[str] = Form(default=[]),
     photos: list[UploadFile] = File(default=[]),
 ):
     if not title.strip():
@@ -170,11 +576,7 @@ def create_memory_with_photos(
 
     # Validate file types before creating the memory
     for photo in photos:
-        if photo.content_type not in ALLOWED_IMAGE_TYPES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported photo type: {photo.content_type}"
-            )
+        validate_photo(photo)
 
     uploaded_keys = []
     memory_id = None
@@ -205,63 +607,39 @@ def create_memory_with_photos(
                 saved_memory = cursor.fetchone()
                 memory_id = saved_memory[0]
 
+                replace_memory_people(cursor, memory_id, people)
+                replace_memory_tags(cursor, memory_id, feelings, "feeling")
+                replace_memory_tags(cursor, memory_id, tags, "tag")
+
                 saved_photos = []
 
                 # Upload each selected photo to S3
                 for index, photo in enumerate(photos):
-                    image_bytes = photo.file.read(MAX_PHOTO_SIZE + 1)
-
-                    if not image_bytes:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="One of the selected photos is empty."
-                        )
-
-                    if len(image_bytes) > MAX_PHOTO_SIZE:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Each photo must be 10 MB or smaller."
-                        )
-
-                    extension = ALLOWED_IMAGE_TYPES[photo.content_type]
-                    unique_name = f"{uuid.uuid4().hex}{extension}"
-                    s3_key = f"memories/{memory_id}/{unique_name}"
-
-                    s3.put_object(
-                        Bucket=bucket,
-                        Key=s3_key,
-                        Body=image_bytes,
-                        ContentType=photo.content_type,
+                    saved_photo = store_photo(
+                        s3,
+                        bucket,
+                        memory_id,
+                        photo,
+                        index,
+                        cursor,
+                        uploaded_keys,
                     )
 
-                    uploaded_keys.append(s3_key)
-
-                    # Save the S3 reference in PostgreSQL
-                    cursor.execute(
-                        """
-                        INSERT INTO memory_photos
-                        (memory_id, s3_key, file_name, content_type, sort_order)
-                        VALUES (%s, %s, %s, %s, %s)
-                        RETURNING id, s3_key, file_name, content_type, sort_order
-                        """,
-                        (
-                            memory_id,
-                            s3_key,
-                            photo.filename,
-                            photo.content_type,
-                            index,
-                        ),
+                    saved_photos.append(
+                        photo_to_response(
+                            saved_photo[0],
+                            saved_photo[1],
+                            saved_photo[2],
+                            saved_photo[3],
+                            saved_photo[4],
+                            s3,
+                            bucket,
+                        )
                     )
 
-                    saved_photo = cursor.fetchone()
-
-                    saved_photos.append({
-                        "id": saved_photo[0],
-                        "s3_key": saved_photo[1],
-                        "file_name": saved_photo[2],
-                        "content_type": saved_photo[3],
-                        "sort_order": saved_photo[4],
-                    })
+                people_rows, feeling_rows, tag_rows = fetch_labels(
+                    cursor, memory_id
+                )
 
         return {
             "message": "Memory and photos saved successfully.",
@@ -271,37 +649,23 @@ def create_memory_with_photos(
                 "story": saved_memory[2],
                 "memory_date": saved_memory[3],
                 "location": saved_memory[4],
+                **labels_to_response(
+                    people_rows, feeling_rows, tag_rows
+                ),
             },
             "photos": saved_photos,
         }
 
     except HTTPException:
         # Remove uploaded files if validation or another HTTP error occurs
-        if uploaded_keys:
-            try:
-                s3 = get_s3_client()
-                bucket = get_bucket_name()
-
-                for key in uploaded_keys:
-                    s3.delete_object(Bucket=bucket, Key=key)
-            except Exception as cleanup_error:
-                print("S3 CLEANUP ERROR:", repr(cleanup_error))
-
+        delete_uploaded_keys(uploaded_keys)
         raise
 
     except Exception as error:
         print("CREATE MEMORY WITH PHOTOS ERROR:", repr(error))
 
         # Remove uploaded files if the database operation fails
-        if uploaded_keys:
-            try:
-                s3 = get_s3_client()
-                bucket = get_bucket_name()
-
-                for key in uploaded_keys:
-                    s3.delete_object(Bucket=bucket, Key=key)
-            except Exception as cleanup_error:
-                print("S3 CLEANUP ERROR:", repr(cleanup_error))
+        delete_uploaded_keys(uploaded_keys)
 
         raise HTTPException(
             status_code=500,
@@ -309,36 +673,436 @@ def create_memory_with_photos(
         )
 
 
-# 5. Retrieve all memories
+# 5. Retrieve all memories, including their photos
 @app.get("/memories")
 def get_memories():
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
+                # One query for every memory and its photos (avoids N+1).
                 cursor.execute(
                     """
-                    SELECT id, title, story, memory_date, location
-                    FROM memories
-                    ORDER BY memory_date DESC, id DESC
+                    SELECT
+                        m.id,
+                        m.title,
+                        m.story,
+                        m.memory_date,
+                        m.location,
+                        p.id,
+                        p.s3_key,
+                        p.file_name,
+                        p.content_type,
+                        p.sort_order
+                    FROM memories m
+                    LEFT JOIN memory_photos p ON p.memory_id = m.id
+                    ORDER BY
+                        m.memory_date DESC,
+                        m.id DESC,
+                        p.sort_order ASC,
+                        p.id ASC
                     """
                 )
 
-                memories = cursor.fetchall()
+                rows = cursor.fetchall()
 
-        return [
-            {
-                "id": row[0],
-                "title": row[1],
-                "story": row[2],
-                "memory_date": row[3],
-                "location": row[4],
-            }
-            for row in memories
-        ]
+                memory_ids = []
+
+                for row in rows:
+                    if row[0] not in memory_ids:
+                        memory_ids.append(row[0])
+
+                people_by_memory = fetch_people_by_memory(cursor, memory_ids)
+                tags_by_memory = fetch_tags_by_memory(cursor, memory_ids)
+
+        s3, bucket = get_signing_context()
+
+        memories = {}
+        memory_order = []
+
+        for row in rows:
+            memory_id = row[0]
+
+            if memory_id not in memories:
+                labels = tags_by_memory.get(memory_id, {})
+
+                memories[memory_id] = {
+                    "id": memory_id,
+                    "title": row[1],
+                    "story": row[2],
+                    "memory_date": row[3],
+                    "location": row[4],
+                    "photos": [],
+                    "people": people_by_memory.get(memory_id, []),
+                    "feelings": labels.get("feelings", []),
+                    "tags": labels.get("tags", []),
+                }
+                memory_order.append(memory_id)
+
+            # LEFT JOIN means row[5] is None when a memory has no photos.
+            if row[5] is not None:
+                memories[memory_id]["photos"].append(
+                    photo_to_response(
+                        row[5],
+                        row[6],
+                        row[7],
+                        row[8],
+                        row[9],
+                        s3,
+                        bucket,
+                    )
+                )
+
+        return [memories[memory_id] for memory_id in memory_order]
 
     except Exception as error:
         print("GET MEMORIES ERROR:", repr(error))
         raise HTTPException(
             status_code=500,
             detail="Could not retrieve memories"
+        )
+
+
+# 6. Retrieve a single memory with its photos
+@app.get("/memories/{memory_id}")
+def get_memory(memory_id: int):
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                memory = fetch_memory_row(cursor, memory_id)
+
+                if memory is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Memory not found"
+                    )
+
+                photos = fetch_photo_rows(cursor, memory_id)
+                people, feelings, tags = fetch_labels(cursor, memory_id)
+
+        return build_memory_response(
+            memory,
+            photos,
+            people,
+            feelings,
+            tags,
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        print("GET MEMORY ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not retrieve memory"
+        )
+
+
+# 7. Update a memory's text fields
+ALLOWED_UPDATE_FIELDS = {"title", "story", "memory_date", "location"}
+
+
+@app.patch("/memories/{memory_id}")
+def update_memory(memory_id: int, updates: MemoryUpdate):
+    provided = updates.model_dump(exclude_unset=True)
+
+    fields = {
+        name: value
+        for name, value in provided.items()
+        if name in ALLOWED_UPDATE_FIELDS
+    }
+
+    label_updates = {
+        name: provided[name]
+        for name in ("people", "feelings", "tags")
+        if name in provided
+    }
+
+    if not fields and not label_updates:
+        raise HTTPException(
+            status_code=400,
+            detail="No changes were provided."
+        )
+
+    if "title" in fields:
+        if fields["title"] is None or not fields["title"].strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Memory title cannot be empty."
+            )
+        fields["title"] = fields["title"].strip()
+
+    if "memory_date" in fields and fields["memory_date"] is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Memory date cannot be empty."
+        )
+
+    if fields.get("story") is not None:
+        fields["story"] = fields["story"].strip() or None
+
+    if fields.get("location") is not None:
+        fields["location"] = fields["location"].strip() or None
+
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                if fields:
+                    assignments = ", ".join(
+                        f"{name} = %s" for name in fields
+                    )
+                    values = list(fields.values())
+
+                    cursor.execute(
+                        f"""
+                        UPDATE memories
+                        SET {assignments}, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s
+                        """,
+                        (*values, memory_id),
+                    )
+
+                memory = fetch_memory_row(cursor, memory_id)
+
+                if memory is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Memory not found"
+                    )
+
+                if "people" in label_updates:
+                    replace_memory_people(
+                        cursor, memory_id, label_updates["people"]
+                    )
+
+                if "feelings" in label_updates:
+                    replace_memory_tags(
+                        cursor,
+                        memory_id,
+                        label_updates["feelings"],
+                        "feeling",
+                    )
+
+                if "tags" in label_updates:
+                    replace_memory_tags(
+                        cursor, memory_id, label_updates["tags"], "tag"
+                    )
+
+                photos = fetch_photo_rows(cursor, memory_id)
+                people, feelings, tags = fetch_labels(cursor, memory_id)
+
+        return build_memory_response(
+            memory,
+            photos,
+            people,
+            feelings,
+            tags,
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        print("UPDATE MEMORY ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not update memory"
+        )
+
+
+# 8. Add photos to an existing memory
+@app.post("/memories/{memory_id}/photos")
+def add_memory_photos(
+    memory_id: int,
+    photos: list[UploadFile] = File(default=[]),
+):
+    if not photos:
+        raise HTTPException(
+            status_code=400,
+            detail="Choose at least one photo to add."
+        )
+
+    if len(photos) > MAX_PHOTOS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"You can upload a maximum of {MAX_PHOTOS} photos at once."
+        )
+
+    for photo in photos:
+        validate_photo(photo)
+
+    uploaded_keys = []
+
+    try:
+        s3 = get_s3_client()
+        bucket = get_bucket_name()
+
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                memory = fetch_memory_row(cursor, memory_id)
+
+                if memory is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Memory not found"
+                    )
+
+                cursor.execute(
+                    "SELECT COUNT(*) FROM memory_photos WHERE memory_id = %s",
+                    (memory_id,),
+                )
+                existing_count = cursor.fetchone()[0]
+
+                if existing_count + len(photos) > MAX_PHOTOS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"This memory already has {existing_count} photo(s). "
+                            f"A memory can hold up to {MAX_PHOTOS}."
+                        )
+                    )
+
+                cursor.execute(
+                    """
+                    SELECT COALESCE(MAX(sort_order), -1)
+                    FROM memory_photos
+                    WHERE memory_id = %s
+                    """,
+                    (memory_id,),
+                )
+                next_sort_order = cursor.fetchone()[0] + 1
+
+                for offset, photo in enumerate(photos):
+                    store_photo(
+                        s3,
+                        bucket,
+                        memory_id,
+                        photo,
+                        next_sort_order + offset,
+                        cursor,
+                        uploaded_keys,
+                    )
+
+                photos_after = fetch_photo_rows(cursor, memory_id)
+                people, feelings, tags = fetch_labels(cursor, memory_id)
+
+        return build_memory_response(
+            memory,
+            photos_after,
+            people,
+            feelings,
+            tags,
+        )
+
+    except HTTPException:
+        delete_uploaded_keys(uploaded_keys)
+        raise
+
+    except Exception as error:
+        print("ADD MEMORY PHOTOS ERROR:", repr(error))
+        delete_uploaded_keys(uploaded_keys)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not add photos to this memory."
+        )
+
+
+# 9. Remove one photo from a memory
+@app.delete("/memories/{memory_id}/photos/{photo_id}")
+def delete_memory_photo(memory_id: int, photo_id: int):
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT s3_key
+                    FROM memory_photos
+                    WHERE id = %s AND memory_id = %s
+                    """,
+                    (photo_id, memory_id),
+                )
+
+                photo = cursor.fetchone()
+
+                if photo is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Photo not found on this memory"
+                    )
+
+                s3_key = photo[0]
+
+                cursor.execute(
+                    "DELETE FROM memory_photos WHERE id = %s",
+                    (photo_id,),
+                )
+
+                memory = fetch_memory_row(cursor, memory_id)
+                photos = fetch_photo_rows(cursor, memory_id)
+                people, feelings, tags = fetch_labels(cursor, memory_id)
+
+        # The database is committed; remove the object afterwards.
+        delete_uploaded_keys([s3_key])
+
+        return build_memory_response(
+            memory,
+            photos,
+            people,
+            feelings,
+            tags,
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        print("DELETE MEMORY PHOTO ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not remove this photo"
+        )
+
+
+# 10. Delete a memory and its photos
+@app.delete("/memories/{memory_id}")
+def delete_memory(memory_id: int):
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                memory = fetch_memory_row(cursor, memory_id)
+
+                if memory is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Memory not found"
+                    )
+
+                cursor.execute(
+                    "SELECT s3_key FROM memory_photos WHERE memory_id = %s",
+                    (memory_id,),
+                )
+                s3_keys = [row[0] for row in cursor.fetchall()]
+
+                # ON DELETE CASCADE removes the memory_photos rows.
+                cursor.execute(
+                    "DELETE FROM memories WHERE id = %s",
+                    (memory_id,),
+                )
+
+        # The database is committed; remove the objects afterwards.
+        delete_uploaded_keys(s3_keys)
+
+        return {
+            "message": "Memory deleted.",
+            "deleted_photos": len(s3_keys),
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        print("DELETE MEMORY ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not delete this memory"
         )

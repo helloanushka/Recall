@@ -20,26 +20,14 @@ import {
 
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
+import { API_BASE_URL } from "../config";
+import MemoryCard from "../components/MemoryCard";
 import type {
   RootStackParamList,
   Memory,
 } from "../navigation/types";
 
 type IconName = React.ComponentProps<typeof Feather>["name"];
-
-const API_BASE_URL = "http://192.168.1.8:8000";
-
-function formatMemoryDate(value: string) {
-  const date = new Date(`${value}T00:00:00`);
-
-  if (Number.isNaN(date.getTime())) return value;
-
-  return date.toLocaleDateString("en-IN", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-  });
-}
 
 function ScreenHeader({
   title,
@@ -254,57 +242,12 @@ export function HomeScreen() {
         ) : (
           <View style={styles.memoryList}>
             {memories.map((memory, index) => (
-              <Pressable
+              <MemoryCard
                 key={memory.id}
+                memory={memory}
+                alternate={index % 2 === 1}
                 onPress={() => openMemory(memory)}
-                style={({ pressed }) => [
-                  styles.memoryCard,
-                  index % 2 === 1 && styles.alternateCard,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <View style={styles.memoryCardTop}>
-                  <View style={styles.memoryIcon}>
-                    <Feather
-                      name="heart"
-                      size={17}
-                      color={colors.rosewood}
-                    />
-                  </View>
-
-                  <View style={styles.cardDateRow}>
-                    <Text style={styles.memoryDate}>
-                      {formatMemoryDate(memory.memory_date)}
-                    </Text>
-                    <Feather
-                      name="chevron-right"
-                      size={17}
-                      color={colors.rosewood}
-                    />
-                  </View>
-                </View>
-
-                <Text style={styles.memoryTitle}>{memory.title}</Text>
-
-                {!!memory.story && (
-                  <Text style={styles.memoryStory} numberOfLines={3}>
-                    {memory.story}
-                  </Text>
-                )}
-
-                {!!memory.location && (
-                  <View style={styles.locationRow}>
-                    <Feather
-                      name="map-pin"
-                      size={13}
-                      color={colors.rosewood}
-                    />
-                    <Text style={styles.locationText}>
-                      {memory.location}
-                    </Text>
-                  </View>
-                )}
-              </Pressable>
+              />
             ))}
           </View>
         )}
@@ -588,60 +531,6 @@ const styles = StyleSheet.create({
   },
   memoryList: {
     gap: 14,
-  },
-  memoryCard: {
-    backgroundColor: "#FFFFFF",
-    borderRadius: 22,
-    padding: 19,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  alternateCard: {
-    backgroundColor: "#FBF5F8",
-  },
-  memoryCardTop: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 15,
-  },
-  memoryIcon: {
-    width: 37,
-    height: 37,
-    borderRadius: 13,
-    backgroundColor: "#F5E5EB",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  cardDateRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  memoryDate: {
-    ...typography.caption,
-    color: colors.textSecondary,
-  },
-  memoryTitle: {
-    fontFamily: "PlayfairDisplay_600SemiBold",
-    fontSize: 21,
-    lineHeight: 28,
-    color: colors.text,
-  },
-  memoryStory: {
-    ...typography.body,
-    color: colors.textSecondary,
-    marginTop: 8,
-  },
-  locationRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    marginTop: 13,
-  },
-  locationText: {
-    ...typography.caption,
-    color: colors.rosewood,
   },
   quoteCard: {
     backgroundColor: "#FFFFFF",
