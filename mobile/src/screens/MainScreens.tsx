@@ -1,4 +1,3 @@
-
 import React, { useCallback, useState } from "react";
 import {
   View,
@@ -24,30 +23,13 @@ import { API_BASE_URL } from "../config";
 import MemoryCard from "../components/MemoryCard";
 import type {
   RootStackParamList,
+  TabParamList,
   Memory,
 } from "../navigation/types";
 
-type IconName = React.ComponentProps<typeof Feather>["name"];
-
-function ScreenHeader({
-  title,
-  subtitle,
-}: {
-  title: string;
-  subtitle: string;
-}) {
-  return (
-    <View style={styles.screenHeader}>
-      <Text style={styles.eyebrow}>YOUR LITTLE UNIVERSE</Text>
-      <Text style={styles.pageTitle}>{title}</Text>
-      <Text style={styles.pageSubtitle}>{subtitle}</Text>
-    </View>
-  );
-}
-
 export function HomeScreen() {
   const navigation =
-    useNavigation<NavigationProp<RootStackParamList>>();
+    useNavigation<NavigationProp<RootStackParamList & TabParamList>>();
 
   const [memories, setMemories] = useState<Memory[]>([]);
   const [loading, setLoading] = useState(true);
@@ -124,7 +106,11 @@ export function HomeScreen() {
             <Text style={styles.greeting}>Hello, dreamer.</Text>
           </View>
 
-          <Pressable style={styles.avatarButton}>
+          <Pressable
+            onPress={() => navigation.navigate("Profile")}
+            style={styles.avatarButton}
+            accessibilityLabel="Open your profile"
+          >
             <Feather name="user" size={21} color={colors.rosewood} />
           </Pressable>
         </View>
@@ -266,68 +252,6 @@ export function HomeScreen() {
         <View style={styles.bottomSpace} />
       </ScrollView>
     </View>
-  );
-}
-
-function PlaceholderScreen({
-  title,
-  subtitle,
-  icon,
-}: {
-  title: string;
-  subtitle: string;
-  icon: IconName;
-}) {
-  return (
-    <View style={styles.placeholderContainer}>
-      <ScreenHeader title={title} subtitle={subtitle} />
-
-      <LinearGradient
-        colors={["#F5E5EC", "#ECE8F6"]}
-        style={styles.placeholderCard}
-      >
-        <View style={styles.placeholderIcon}>
-          <Feather name={icon} size={31} color={colors.rosewood} />
-        </View>
-
-        <Text style={styles.placeholderTitle}>Coming together</Text>
-
-        <Text style={styles.placeholderDescription}>
-          This space is part of your Recall experience. We're building it
-          step by step.
-        </Text>
-      </LinearGradient>
-    </View>
-  );
-}
-
-export function ExploreScreen() {
-  return (
-    <PlaceholderScreen
-      title="Explore"
-      subtitle="Find memories by people, places and feelings."
-      icon="compass"
-    />
-  );
-}
-
-export function SavedScreen() {
-  return (
-    <PlaceholderScreen
-      title="Saved"
-      subtitle="The moments you want to keep close."
-      icon="bookmark"
-    />
-  );
-}
-
-export function ProfileScreen() {
-  return (
-    <PlaceholderScreen
-      title="Your space"
-      subtitle="Your memories, preferences and settings."
-      icon="user"
-    />
   );
 }
 
@@ -556,52 +480,6 @@ const styles = StyleSheet.create({
   },
   bottomSpace: {
     height: 15,
-  },
-  placeholderContainer: {
-    flex: 1,
-    backgroundColor: colors.background,
-    padding: 22,
-    paddingTop: 35,
-  },
-  screenHeader: {
-    marginBottom: 30,
-  },
-  pageTitle: {
-    ...typography.display,
-    color: colors.text,
-    marginTop: 7,
-  },
-  pageSubtitle: {
-    ...typography.body,
-    color: colors.textSecondary,
-    marginTop: 5,
-  },
-  placeholderCard: {
-    borderRadius: 24,
-    minHeight: 250,
-    alignItems: "center",
-    justifyContent: "center",
-    padding: 25,
-  },
-  placeholderIcon: {
-    width: 65,
-    height: 65,
-    borderRadius: 23,
-    backgroundColor: "rgba(255,255,255,0.75)",
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 18,
-  },
-  placeholderTitle: {
-    ...typography.heading,
-    color: colors.text,
-    fontSize: 22,
-  },
-  placeholderDescription: {
-    ...typography.body,
-    color: colors.textSecondary,
-    textAlign: "center",
-    marginTop: 9,
   },
   pressed: {
     opacity: 0.82,

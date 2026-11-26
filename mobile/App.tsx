@@ -8,6 +8,8 @@ import TabNavigator from "./src/navigation/TabNavigator";
 import AddMemoryScreen from "./src/screens/AddMemoryScreen";
 import EditMemoryScreen from "./src/screens/EditMemoryScreen";
 import MemoryDetailScreen from "./src/screens/MemoryDetailScreen";
+import PeopleScreen from "./src/screens/PeopleScreen";
+import PersonMemoriesScreen from "./src/screens/PersonMemoriesScreen";
 import type { RootStackParamList } from "./src/navigation/types";
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -40,6 +42,11 @@ export default function App() {
         <Stack.Screen
           name="MemoryDetail"
           component={MemoryDetailScreen}
+        />
+        <Stack.Screen name="People" component={PeopleScreen} />
+        <Stack.Screen
+          name="PersonMemories"
+          component={PersonMemoriesScreen}
         />
       </Stack.Navigator>
     </NavigationContainer>

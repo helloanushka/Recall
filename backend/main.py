@@ -125,7 +125,7 @@ def get_signing_context():
 def fetch_memory_row(cursor, memory_id):
     cursor.execute(
         """
-        SELECT id, title, story, memory_date, location
+        SELECT id, title, story, memory_date, location, is_saved
         FROM memories
         WHERE id = %s
         """,
@@ -172,6 +172,7 @@ def build_memory_response(
         "story": memory_row[2],
         "memory_date": memory_row[3],
         "location": memory_row[4],
+        "is_saved": memory_row[5],
         "photos": [
             photo_to_response(
                 row[0],
@@ -458,6 +459,7 @@ class MemoryUpdate(BaseModel):
     story: str | None = None
     memory_date: date | None = None
     location: str | None = None
+    is_saved: bool | None = None
     people: list[str] | None = None
     feelings: list[str] | None = None
     tags: list[str] | None = None
@@ -512,7 +514,7 @@ def create_memory(memory: MemoryCreate):
                     INSERT INTO memories
                     (title, story, memory_date, location)
                     VALUES (%s, %s, %s, %s)
-                    RETURNING id, title, story, memory_date, location
+                    RETURNING id, title, story, memory_date, location, is_saved
                     """,
                     (
                         memory.title.strip(),
@@ -594,7 +596,7 @@ def create_memory_with_photos(
                     INSERT INTO memories
                     (title, story, memory_date, location)
                     VALUES (%s, %s, %s, %s)
-                    RETURNING id, title, story, memory_date, location
+                    RETURNING id, title, story, memory_date, location, is_saved
                     """,
                     (
                         title.strip(),
@@ -649,6 +651,7 @@ def create_memory_with_photos(
                 "story": saved_memory[2],
                 "memory_date": saved_memory[3],
                 "location": saved_memory[4],
+                "is_saved": saved_memory[5],
                 **labels_to_response(
                     people_rows, feeling_rows, tag_rows
                 ),
@@ -673,21 +676,85 @@ def create_memory_with_photos(
         )
 
 
-# 5. Retrieve all memories, including their photos
+# 5. Retrieve memories, optionally filtered by text, person or saved state
+def build_memories_filter(q, person_id, saved):
+    clauses = []
+    params = []
+
+    if saved is not None:
+        clauses.append("m.is_saved = %s")
+        params.append(saved)
+
+    if person_id is not None:
+        clauses.append(
+            """
+            EXISTS (
+                SELECT 1 FROM memory_people mpe
+                WHERE mpe.memory_id = m.id AND mpe.person_id = %s
+            )
+            """
+        )
+        params.append(person_id)
+
+    if q and q.strip():
+        term = (
+            "%"
+            + q.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            + "%"
+        )
+
+        clauses.append(
+            """
+            (
+                m.title ILIKE %s
+                OR COALESCE(m.story, '') ILIKE %s
+                OR COALESCE(m.location, '') ILIKE %s
+                OR EXISTS (
+                    SELECT 1 FROM memory_people mpq
+                    JOIN people pq ON pq.id = mpq.person_id
+                    WHERE mpq.memory_id = m.id AND pq.name ILIKE %s
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_tags mtq
+                    JOIN tags tq ON tq.id = mtq.tag_id
+                    WHERE mtq.memory_id = m.id AND tq.name ILIKE %s
+                )
+            )
+            """
+        )
+        params.extend([term] * 5)
+
+    where_sql = ""
+    if clauses:
+        where_sql = "WHERE " + " AND ".join(clauses)
+
+    return where_sql, params
+
+
 @app.get("/memories")
-def get_memories():
+def get_memories(
+    q: str | None = None,
+    person_id: int | None = None,
+    saved: bool | None = None,
+):
     try:
+        where_sql, params = build_memories_filter(q, person_id, saved)
+
         with get_connection() as connection:
             with connection.cursor() as cursor:
                 # One query for every memory and its photos (avoids N+1).
                 cursor.execute(
-                    """
+                    f"""
                     SELECT
                         m.id,
                         m.title,
                         m.story,
                         m.memory_date,
                         m.location,
+                        m.is_saved,
                         p.id,
                         p.s3_key,
                         p.file_name,
@@ -695,12 +762,14 @@ def get_memories():
                         p.sort_order
                     FROM memories m
                     LEFT JOIN memory_photos p ON p.memory_id = m.id
+                    {where_sql}
                     ORDER BY
                         m.memory_date DESC,
                         m.id DESC,
                         p.sort_order ASC,
                         p.id ASC
-                    """
+                    """,
+                    params,
                 )
 
                 rows = cursor.fetchall()
@@ -731,6 +800,7 @@ def get_memories():
                     "story": row[2],
                     "memory_date": row[3],
                     "location": row[4],
+                    "is_saved": row[5],
                     "photos": [],
                     "people": people_by_memory.get(memory_id, []),
                     "feelings": labels.get("feelings", []),
@@ -738,15 +808,15 @@ def get_memories():
                 }
                 memory_order.append(memory_id)
 
-            # LEFT JOIN means row[5] is None when a memory has no photos.
-            if row[5] is not None:
+            # LEFT JOIN means row[6] is None when a memory has no photos.
+            if row[6] is not None:
                 memories[memory_id]["photos"].append(
                     photo_to_response(
-                        row[5],
                         row[6],
                         row[7],
                         row[8],
                         row[9],
+                        row[10],
                         s3,
                         bucket,
                     )
@@ -759,6 +829,65 @@ def get_memories():
         raise HTTPException(
             status_code=500,
             detail="Could not retrieve memories"
+        )
+
+
+# 5b. People in your story, with memory counts and a cover photo
+@app.get("/people")
+def get_people():
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT p.id, p.name, COUNT(DISTINCT mp.memory_id)
+                    FROM people p
+                    JOIN memory_people mp ON mp.person_id = p.id
+                    GROUP BY p.id, p.name
+                    ORDER BY lower(p.name)
+                    """
+                )
+
+                rows = cursor.fetchall()
+
+                cursor.execute(
+                    """
+                    SELECT DISTINCT ON (mp.person_id)
+                        mp.person_id,
+                        ph.s3_key
+                    FROM memory_people mp
+                    JOIN memories m ON m.id = mp.memory_id
+                    JOIN memory_photos ph ON ph.memory_id = m.id
+                    ORDER BY
+                        mp.person_id,
+                        m.memory_date DESC,
+                        m.id DESC,
+                        ph.sort_order ASC,
+                        ph.id ASC
+                    """
+                )
+
+                covers = {row[0]: row[1] for row in cursor.fetchall()}
+
+        s3, bucket = get_signing_context()
+
+        return [
+            {
+                "id": row[0],
+                "name": row[1],
+                "memory_count": row[2],
+                "cover_url": presign_photo_url(
+                    s3, bucket, covers.get(row[0])
+                ),
+            }
+            for row in rows
+        ]
+
+    except Exception as error:
+        print("GET PEOPLE ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not retrieve people"
         )
 
 
@@ -799,7 +928,13 @@ def get_memory(memory_id: int):
 
 
 # 7. Update a memory's text fields
-ALLOWED_UPDATE_FIELDS = {"title", "story", "memory_date", "location"}
+ALLOWED_UPDATE_FIELDS = {
+    "title",
+    "story",
+    "memory_date",
+    "location",
+    "is_saved",
+}
 
 
 @app.patch("/memories/{memory_id}")
@@ -836,6 +971,12 @@ def update_memory(memory_id: int, updates: MemoryUpdate):
         raise HTTPException(
             status_code=400,
             detail="Memory date cannot be empty."
+        )
+
+    if "is_saved" in fields and fields["is_saved"] is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Saved state must be true or false."
         )
 
     if fields.get("story") is not None:

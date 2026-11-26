@@ -1,18 +1,16 @@
-
 import React from "react";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import { Feather } from "@expo/vector-icons";
 
-import {
-  HomeScreen,
-  ExploreScreen,
-  SavedScreen,
-  ProfileScreen,
-} from "../screens/MainScreens";
+import { HomeScreen } from "../screens/MainScreens";
+import ExploreScreen from "../screens/ExploreScreen";
+import SavedScreen from "../screens/SavedScreen";
+import ProfileScreen from "../screens/ProfileScreen";
 
 import { colors } from "../theme/colors";
+import type { TabParamList } from "./types";
 
-const Tab = createBottomTabNavigator();
+const Tab = createBottomTabNavigator<TabParamList>();
 
 export default function TabNavigator() {
   return (

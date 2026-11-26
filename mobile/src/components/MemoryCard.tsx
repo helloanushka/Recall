@@ -63,9 +63,22 @@ export default function MemoryCard({
       )}
 
       <View style={styles.body}>
-        <Text style={styles.date}>
-          {formatMemoryDate(memory.memory_date)}
-        </Text>
+        <View style={styles.dateRow}>
+          <Text style={styles.date}>
+            {formatMemoryDate(memory.memory_date)}
+          </Text>
+
+          {memory.is_saved && (
+            <View style={styles.savedPill}>
+              <Feather
+                name="bookmark"
+                size={10}
+                color={colors.rosewood}
+              />
+              <Text style={styles.savedText}>Saved</Text>
+            </View>
+          )}
+        </View>
 
         <Text style={styles.title}>{memory.title}</Text>
 
@@ -140,6 +153,26 @@ const styles = StyleSheet.create({
   },
   body: {
     padding: 18,
+  },
+  dateRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  savedPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "#F4E5EB",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 12,
+  },
+  savedText: {
+    ...typography.caption,
+    color: colors.rosewood,
+    fontSize: 10,
   },
   date: {
     ...typography.caption,

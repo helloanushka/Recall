@@ -8,6 +8,7 @@ import {
   StatusBar,
   Image,
   ActivityIndicator,
+  Alert,
   useWindowDimensions,
 } from "react-native";
 import { Feather } from "@expo/vector-icons";
@@ -17,6 +18,7 @@ import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
 import { API_BASE_URL } from "../config";
+import { setMemorySaved } from "../api/memories";
 import { formatMemoryDateLong } from "../utils/formatDate";
 import type { RootStackParamList, Memory } from "../navigation/types";
 
@@ -31,6 +33,7 @@ export default function MemoryDetailScreen({ navigation, route }: Props) {
   const [refreshError, setRefreshError] = useState("");
   const [activePhoto, setActivePhoto] = useState(0);
   const [failedPhotoIds, setFailedPhotoIds] = useState<number[]>([]);
+  const [savedBusy, setSavedBusy] = useState(false);
 
   const galleryWidth = width - 48;
 
@@ -79,6 +82,32 @@ export default function MemoryDetailScreen({ navigation, route }: Props) {
     );
   }
 
+  async function toggleSaved() {
+    if (savedBusy) {
+      return;
+    }
+
+    const nextSaved = !memory.is_saved;
+
+    setSavedBusy(true);
+
+    try {
+      const updated = await setMemorySaved(memory.id, nextSaved);
+
+      setMemory((current) => ({
+        ...current,
+        is_saved: updated.is_saved,
+      }));
+    } catch (error) {
+      Alert.alert(
+        "Couldn't update Saved",
+        error instanceof Error ? error.message : "Please try again."
+      );
+    } finally {
+      setSavedBusy(false);
+    }
+  }
+
   return (
     <View style={styles.container}>
       <StatusBar barStyle="dark-content" />
@@ -100,19 +129,52 @@ export default function MemoryDetailScreen({ navigation, route }: Props) {
             <Text style={styles.backText}>Back to memories</Text>
           </Pressable>
 
-          <Pressable
-            onPress={() =>
-              navigation.navigate("EditMemory", { memory })
-            }
-            style={styles.editButton}
-            accessibilityLabel="Edit this memory"
-          >
-            <Feather
-              name="edit-3"
-              size={18}
-              color={colors.rosewood}
-            />
-          </Pressable>
+          <View style={styles.headerActions}>
+            <Pressable
+              onPress={toggleSaved}
+              disabled={savedBusy}
+              style={[
+                styles.savedButton,
+                memory.is_saved && styles.savedButtonActive,
+              ]}
+              accessibilityLabel={
+                memory.is_saved
+                  ? "Remove from Saved"
+                  : "Save this memory"
+              }
+            >
+              {savedBusy ? (
+                <ActivityIndicator
+                  size="small"
+                  color={
+                    memory.is_saved ? "#FFFFFF" : colors.rosewood
+                  }
+                />
+              ) : (
+                <Feather
+                  name="bookmark"
+                  size={18}
+                  color={
+                    memory.is_saved ? "#FFFFFF" : colors.rosewood
+                  }
+                />
+              )}
+            </Pressable>
+
+            <Pressable
+              onPress={() =>
+                navigation.navigate("EditMemory", { memory })
+              }
+              style={styles.editButton}
+              accessibilityLabel="Edit this memory"
+            >
+              <Feather
+                name="edit-3"
+                size={18}
+                color={colors.rosewood}
+              />
+            </Pressable>
+          </View>
         </View>
 
         <Text style={styles.eyebrow}>A MOMENT YOU KEPT</Text>
@@ -369,6 +431,22 @@ const styles = StyleSheet.create({
     backgroundColor: "#F5E5EB",
     alignItems: "center",
     justifyContent: "center",
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  savedButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: "#F5E5EB",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  savedButtonActive: {
+    backgroundColor: colors.rosewood,
   },
   backText: {
     ...typography.button,
