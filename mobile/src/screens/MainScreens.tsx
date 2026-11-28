@@ -19,7 +19,7 @@ import {
 
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
-import { API_BASE_URL } from "../config";
+import { apiRequest } from "../api/client";
 import MemoryCard from "../components/MemoryCard";
 import type {
   RootStackParamList,
@@ -46,13 +46,7 @@ export function HomeScreen() {
     setError("");
 
     try {
-      const response = await fetch(`${API_BASE_URL}/memories`);
-
-      if (!response.ok) {
-        throw new Error(`Server returned ${response.status}`);
-      }
-
-      const data: unknown = await response.json();
+      const data = await apiRequest<unknown>("/memories");
 
       if (!Array.isArray(data)) {
         throw new Error("Unexpected server response.");

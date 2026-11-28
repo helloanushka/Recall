@@ -8,6 +8,7 @@ import {
   StatusBar,
   RefreshControl,
   ActivityIndicator,
+  Alert,
 } from "react-native";
 import { Feather } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
@@ -19,6 +20,7 @@ import {
 
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
+import { useAuth } from "../auth/AuthContext";
 import { formatMemoryDateLong } from "../utils/formatDate";
 import { fetchMemories, fetchPeople } from "../api/memories";
 import type {
@@ -31,6 +33,9 @@ import type {
 export default function ProfileScreen() {
   const navigation =
     useNavigation<NavigationProp<RootStackParamList & TabParamList>>();
+  const { user, signOut } = useAuth();
+
+  const firstName = user?.name?.trim().split(/\s+/)[0] || null;
 
   const [memories, setMemories] = useState<Memory[]>([]);
   const [people, setPeople] = useState<Person[]>([]);
@@ -91,6 +96,23 @@ export default function ProfileScreen() {
     { label: "Saved", value: savedCount, icon: "bookmark" as const },
   ];
 
+  function confirmSignOut() {
+    Alert.alert(
+      "Sign out of Recall?",
+      "Your memories stay safe in your account. You can sign back in any time.",
+      [
+        { text: "Stay", style: "cancel" },
+        {
+          text: "Sign out",
+          style: "destructive",
+          onPress: () => {
+            signOut();
+          },
+        },
+      ]
+    );
+  }
+
   return (
     <View style={styles.container}>
       <StatusBar barStyle="dark-content" />
@@ -125,9 +147,13 @@ export default function ProfileScreen() {
           </View>
 
           <Text style={styles.heroEyebrow}>RECALL</Text>
-          <Text style={styles.heroTitle}>Hello, dreamer.</Text>
+          <Text style={styles.heroTitle}>
+            {firstName ? `Hello, ${firstName}.` : "Hello, dreamer."}
+          </Text>
           <Text style={styles.heroText}>
-            Your memories live here, gently kept and always yours.
+            {user?.email
+              ? `Signed in as ${user.email}. Your memories are only yours.`
+              : "Your memories live here, gently kept and always yours."}
           </Text>
 
           <View style={styles.heroOrb} />
@@ -285,9 +311,36 @@ export default function ProfileScreen() {
           </>
         )}
 
+        <Text style={styles.sectionLabel}>YOUR ACCOUNT</Text>
+
+        <View style={styles.row}>
+          <View style={styles.rowIcon}>
+            <Feather name="mail" size={17} color={colors.rosewood} />
+          </View>
+
+          <View style={styles.rowContent}>
+            <Text style={styles.rowTitle}>
+              {user?.name?.trim() || "Signed in"}
+            </Text>
+            <Text style={styles.rowMeta}>{user?.email ?? ""}</Text>
+          </View>
+
+          <Feather name="lock" size={15} color={colors.lilac} />
+        </View>
+
+        <Pressable
+          onPress={confirmSignOut}
+          style={({ pressed }) => [
+            styles.signOutButton,
+            pressed && styles.pressed,
+          ]}
+        >
+          <Feather name="log-out" size={16} color={colors.rosewood} />
+          <Text style={styles.signOutText}>Sign out</Text>
+        </Pressable>
+
         <View style={styles.quoteCard}>
           <Feather name="feather" size={17} color={colors.lilac} />
-
           <Text style={styles.quoteText}>
             "We are made of the little moments we choose to remember."
           </Text>
@@ -517,6 +570,24 @@ const styles = StyleSheet.create({
     lineHeight: 25,
     color: colors.text,
     marginTop: 9,
+  },
+  signOutButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 9,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: "#FFFFFF",
+    paddingVertical: 14,
+    marginTop: 2,
+    marginBottom: 20,
+  },
+  signOutText: {
+    ...typography.button,
+    color: colors.rosewood,
+    fontSize: 14,
   },
   bottomSpace: {
     height: 12,

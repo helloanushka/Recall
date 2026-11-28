@@ -1,5 +1,8 @@
 ﻿
+import hashlib
+import hmac
 import os
+import secrets
 import uuid
 from pathlib import Path
 from datetime import date
@@ -7,7 +10,16 @@ from datetime import date
 import boto3
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    UploadFile,
+    File,
+    Form,
+    Depends,
+    Header,
+)
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from botocore.exceptions import ClientError
 
@@ -16,6 +28,13 @@ from botocore.exceptions import ClientError
 load_dotenv(Path(__file__).with_name(".env"))
 
 app = FastAPI(title="Recall API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 MAX_PHOTOS = 5
 MAX_PHOTO_SIZE = 10 * 1024 * 1024  # 10 MB per photo
@@ -66,6 +85,133 @@ def get_bucket_name():
         raise RuntimeError("AWS_S3_BUCKET is missing from backend/.env")
 
     return bucket
+
+
+# Authentication
+SCRYPT_N = 2 ** 14
+SCRYPT_R = 8
+SCRYPT_P = 1
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=64,
+    )
+
+    return (
+        f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}"
+        f"${salt.hex()}${digest.hex()}"
+    )
+
+
+def verify_password(password, stored):
+    try:
+        scheme, n, r, p, salt_hex, digest_hex = stored.split("$")
+
+        if scheme != "scrypt":
+            return False
+
+        expected = bytes.fromhex(digest_hex)
+
+        actual = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=bytes.fromhex(salt_hex),
+            n=int(n),
+            r=int(r),
+            p=int(p),
+            dklen=len(expected),
+        )
+
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def hash_token(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def get_current_user(authorization: str | None = Header(default=None)):
+    """Resolve the bearer token to a user. Raises 401 when invalid."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Please sign in.",
+        )
+
+    token = authorization[7:].strip()
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Please sign in.",
+        )
+
+    token_hash = hash_token(token)
+
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT u.id, u.email, u.name
+                    FROM auth_sessions s
+                    JOIN users u ON u.id = s.user_id
+                    WHERE s.token_hash = %s
+                    """,
+                    (token_hash,),
+                )
+
+                row = cursor.fetchone()
+
+    except Exception as error:
+        print("AUTH LOOKUP ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not verify your session."
+        )
+
+    if row is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please sign in again."
+        )
+
+    return {
+        "id": row[0],
+        "email": row[1],
+        "name": row[2],
+        "token_hash": token_hash,
+    }
+
+
+def create_session(cursor, user_id):
+    token = secrets.token_urlsafe(32)
+
+    cursor.execute(
+        """
+        INSERT INTO auth_sessions (user_id, token_hash)
+        VALUES (%s, %s)
+        """,
+        (user_id, hash_token(token)),
+    )
+
+    return token
+
+
+def user_to_response(user_row):
+    return {
+        "id": user_row[0],
+        "email": user_row[1],
+        "name": user_row[2],
+    }
 
 
 # Presigned photo URLs
@@ -122,14 +268,38 @@ def get_signing_context():
         return None, None
 
 
-def fetch_memory_row(cursor, memory_id):
+def prune_unused_labels(cursor, user_id):
+    """Delete people and tags that no memory references any more."""
+    cursor.execute(
+        """
+        DELETE FROM people p
+        WHERE p.user_id = %s
+          AND NOT EXISTS (
+              SELECT 1 FROM memory_people mp WHERE mp.person_id = p.id
+          )
+        """,
+        (user_id,),
+    )
+    cursor.execute(
+        """
+        DELETE FROM tags t
+        WHERE t.user_id = %s
+          AND NOT EXISTS (
+              SELECT 1 FROM memory_tags mt WHERE mt.tag_id = t.id
+          )
+        """,
+        (user_id,),
+    )
+
+
+def fetch_memory_row(cursor, memory_id, user_id):
     cursor.execute(
         """
         SELECT id, title, story, memory_date, location, is_saved
         FROM memories
-        WHERE id = %s
+        WHERE id = %s AND user_id = %s
         """,
-        (memory_id,),
+        (memory_id, user_id),
     )
 
     return cursor.fetchone()
@@ -285,40 +455,54 @@ def clean_names(values):
     return cleaned
 
 
-def get_or_create_person(cursor, name):
+def get_or_create_person(cursor, name, user_id):
     cursor.execute(
-        "INSERT INTO people (name) VALUES (%s) ON CONFLICT DO NOTHING",
-        (name,),
+        """
+        INSERT INTO people (name, user_id)
+        VALUES (%s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        (name, user_id),
     )
     cursor.execute(
-        "SELECT id FROM people WHERE lower(name) = lower(%s)",
-        (name,),
-    )
-
-    return cursor.fetchone()[0]
-
-
-def get_or_create_tag(cursor, name, kind):
-    cursor.execute(
-        "INSERT INTO tags (name, kind) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-        (name, kind),
-    )
-    cursor.execute(
-        "SELECT id FROM tags WHERE kind = %s AND lower(name) = lower(%s)",
-        (kind, name),
+        """
+        SELECT id FROM people
+        WHERE user_id = %s AND lower(name) = lower(%s)
+        """,
+        (user_id, name),
     )
 
     return cursor.fetchone()[0]
 
 
-def replace_memory_people(cursor, memory_id, names):
+def get_or_create_tag(cursor, name, kind, user_id):
+    cursor.execute(
+        """
+        INSERT INTO tags (name, kind, user_id)
+        VALUES (%s, %s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        (name, kind, user_id),
+    )
+    cursor.execute(
+        """
+        SELECT id FROM tags
+        WHERE user_id = %s AND kind = %s AND lower(name) = lower(%s)
+        """,
+        (user_id, kind, name),
+    )
+
+    return cursor.fetchone()[0]
+
+
+def replace_memory_people(cursor, memory_id, names, user_id):
     cursor.execute(
         "DELETE FROM memory_people WHERE memory_id = %s",
         (memory_id,),
     )
 
     for name in clean_names(names):
-        person_id = get_or_create_person(cursor, name)
+        person_id = get_or_create_person(cursor, name, user_id)
 
         cursor.execute(
             """
@@ -330,18 +514,20 @@ def replace_memory_people(cursor, memory_id, names):
         )
 
 
-def replace_memory_tags(cursor, memory_id, names, kind):
+def replace_memory_tags(cursor, memory_id, names, kind, user_id):
     cursor.execute(
         """
         DELETE FROM memory_tags
         WHERE memory_id = %s
-          AND tag_id IN (SELECT id FROM tags WHERE kind = %s)
+          AND tag_id IN (
+              SELECT id FROM tags WHERE kind = %s AND user_id = %s
+          )
         """,
-        (memory_id, kind),
+        (memory_id, kind, user_id),
     )
 
     for name in clean_names(names):
-        tag_id = get_or_create_tag(cursor, name, kind)
+        tag_id = get_or_create_tag(cursor, name, kind, user_id)
 
         cursor.execute(
             """
@@ -465,6 +651,17 @@ class MemoryUpdate(BaseModel):
     tags: list[str] | None = None
 
 
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    name: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
 # 1. Basic API health check
 @app.get("/health")
 def health_check():
@@ -497,13 +694,102 @@ def database_health_check():
         )
 
 
-# 3. Create a new memory using the existing JSON endpoint
-@app.post("/memories")
-def create_memory(memory: MemoryCreate):
-    if not memory.title.strip():
+# 2b. Authentication
+def normalize_email(value):
+    return (value or "").strip().lower()
+
+
+def validate_credentials(email, password):
+    if not email or "@" not in email or len(email) > 254:
         raise HTTPException(
             status_code=400,
-            detail="Memory title cannot be empty."
+            detail="Enter a valid email address."
+        )
+
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be at least 8 characters."
+        )
+
+
+@app.post("/auth/register")
+def register(payload: RegisterRequest):
+    email = normalize_email(payload.email)
+    validate_credentials(email, payload.password)
+
+    name = (payload.name or "").strip() or None
+
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM users WHERE lower(email) = %s",
+                    (email,),
+                )
+
+                if cursor.fetchone() is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="An account with this email already exists."
+                    )
+
+                cursor.execute(
+                    """
+                    INSERT INTO users (email, name, password_hash)
+                    VALUES (%s, %s, %s)
+                    RETURNING id, email, name
+                    """,
+                    (email, name, hash_password(payload.password)),
+                )
+
+                user = cursor.fetchone()
+
+                cursor.execute(
+                    "UPDATE memories SET user_id = %s WHERE user_id IS NULL",
+                    (user[0],),
+                )
+                cursor.execute(
+                    "UPDATE people SET user_id = %s WHERE user_id IS NULL",
+                    (user[0],),
+                )
+                cursor.execute(
+                    "UPDATE tags SET user_id = %s WHERE user_id IS NULL",
+                    (user[0],),
+                )
+
+                token = create_session(cursor, user[0])
+
+        return {
+            "token": token,
+            "user": user_to_response(user),
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        if getattr(error, "sqlstate", None) == "23505":
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists."
+            )
+
+        print("REGISTER ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create your account."
+        )
+
+
+@app.post("/auth/login")
+def login(payload: LoginRequest):
+    email = normalize_email(payload.email)
+
+    if not email or not payload.password:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter your email and password."
         )
 
     try:
@@ -511,9 +797,92 @@ def create_memory(memory: MemoryCreate):
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
+                    SELECT id, email, name, password_hash
+                    FROM users
+                    WHERE lower(email) = %s
+                    """,
+                    (email,),
+                )
+
+                row = cursor.fetchone()
+
+                if row is None or not verify_password(
+                    payload.password, row[3]
+                ):
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Email or password is incorrect."
+                    )
+
+                token = create_session(cursor, row[0])
+
+        return {
+            "token": token,
+            "user": user_to_response(row),
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        print("LOGIN ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not sign you in."
+        )
+
+
+@app.get("/auth/me")
+def auth_me(current_user: dict = Depends(get_current_user)):
+    return {
+        "id": current_user["id"],
+        "email": current_user["email"],
+        "name": current_user["name"],
+    }
+
+
+@app.post("/auth/logout")
+def auth_logout(current_user: dict = Depends(get_current_user)):
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM auth_sessions WHERE token_hash = %s",
+                    (current_user["token_hash"],),
+                )
+
+        return {"message": "Signed out."}
+
+    except Exception as error:
+        print("LOGOUT ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not sign you out."
+        )
+
+
+# 3. Create a new memory using the existing JSON endpoint
+@app.post("/memories")
+def create_memory(
+    memory: MemoryCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    if not memory.title.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Memory title cannot be empty."
+        )
+
+    user_id = current_user["id"]
+
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
                     INSERT INTO memories
-                    (title, story, memory_date, location)
-                    VALUES (%s, %s, %s, %s)
+                    (title, story, memory_date, location, user_id)
+                    VALUES (%s, %s, %s, %s, %s)
                     RETURNING id, title, story, memory_date, location, is_saved
                     """,
                     (
@@ -521,15 +890,22 @@ def create_memory(memory: MemoryCreate):
                         memory.story.strip() if memory.story else None,
                         memory.memory_date,
                         memory.location.strip() if memory.location else None,
+                        user_id,
                     ),
                 )
 
                 saved_memory = cursor.fetchone()
                 memory_id = saved_memory[0]
 
-                replace_memory_people(cursor, memory_id, memory.people)
-                replace_memory_tags(cursor, memory_id, memory.feelings, "feeling")
-                replace_memory_tags(cursor, memory_id, memory.tags, "tag")
+                replace_memory_people(
+                    cursor, memory_id, memory.people, user_id
+                )
+                replace_memory_tags(
+                    cursor, memory_id, memory.feelings, "feeling", user_id
+                )
+                replace_memory_tags(
+                    cursor, memory_id, memory.tags, "tag", user_id
+                )
 
                 people, feelings, tags = fetch_labels(cursor, memory_id)
 
@@ -563,12 +939,15 @@ def create_memory_with_photos(
     feelings: list[str] = Form(default=[]),
     tags: list[str] = Form(default=[]),
     photos: list[UploadFile] = File(default=[]),
+    current_user: dict = Depends(get_current_user),
 ):
     if not title.strip():
         raise HTTPException(
             status_code=400,
             detail="Memory title cannot be empty."
         )
+
+    user_id = current_user["id"]
 
     if len(photos) > MAX_PHOTOS:
         raise HTTPException(
@@ -594,8 +973,8 @@ def create_memory_with_photos(
                 cursor.execute(
                     """
                     INSERT INTO memories
-                    (title, story, memory_date, location)
-                    VALUES (%s, %s, %s, %s)
+                    (title, story, memory_date, location, user_id)
+                    VALUES (%s, %s, %s, %s, %s)
                     RETURNING id, title, story, memory_date, location, is_saved
                     """,
                     (
@@ -603,15 +982,20 @@ def create_memory_with_photos(
                         story.strip() if story else None,
                         memory_date,
                         location.strip() if location else None,
+                        user_id,
                     ),
                 )
 
                 saved_memory = cursor.fetchone()
                 memory_id = saved_memory[0]
 
-                replace_memory_people(cursor, memory_id, people)
-                replace_memory_tags(cursor, memory_id, feelings, "feeling")
-                replace_memory_tags(cursor, memory_id, tags, "tag")
+                replace_memory_people(cursor, memory_id, people, user_id)
+                replace_memory_tags(
+                    cursor, memory_id, feelings, "feeling", user_id
+                )
+                replace_memory_tags(
+                    cursor, memory_id, tags, "tag", user_id
+                )
 
                 saved_photos = []
 
@@ -677,9 +1061,9 @@ def create_memory_with_photos(
 
 
 # 5. Retrieve memories, optionally filtered by text, person or saved state
-def build_memories_filter(q, person_id, saved):
-    clauses = []
-    params = []
+def build_memories_filter(q, person_id, saved, user_id):
+    clauses = ["m.user_id = %s"]
+    params = [user_id]
 
     if saved is not None:
         clauses.append("m.is_saved = %s")
@@ -690,11 +1074,14 @@ def build_memories_filter(q, person_id, saved):
             """
             EXISTS (
                 SELECT 1 FROM memory_people mpe
-                WHERE mpe.memory_id = m.id AND mpe.person_id = %s
+                JOIN people pe ON pe.id = mpe.person_id
+                WHERE mpe.memory_id = m.id
+                  AND mpe.person_id = %s
+                  AND pe.user_id = %s
             )
             """
         )
-        params.append(person_id)
+        params.extend([person_id, user_id])
 
     if q and q.strip():
         term = (
@@ -715,17 +1102,21 @@ def build_memories_filter(q, person_id, saved):
                 OR EXISTS (
                     SELECT 1 FROM memory_people mpq
                     JOIN people pq ON pq.id = mpq.person_id
-                    WHERE mpq.memory_id = m.id AND pq.name ILIKE %s
+                    WHERE mpq.memory_id = m.id
+                      AND pq.name ILIKE %s
+                      AND pq.user_id = %s
                 )
                 OR EXISTS (
                     SELECT 1 FROM memory_tags mtq
                     JOIN tags tq ON tq.id = mtq.tag_id
-                    WHERE mtq.memory_id = m.id AND tq.name ILIKE %s
+                    WHERE mtq.memory_id = m.id
+                      AND tq.name ILIKE %s
+                      AND tq.user_id = %s
                 )
             )
             """
         )
-        params.extend([term] * 5)
+        params.extend([term, term, term, term, user_id, term, user_id])
 
     where_sql = ""
     if clauses:
@@ -739,9 +1130,12 @@ def get_memories(
     q: str | None = None,
     person_id: int | None = None,
     saved: bool | None = None,
+    current_user: dict = Depends(get_current_user),
 ):
     try:
-        where_sql, params = build_memories_filter(q, person_id, saved)
+        where_sql, params = build_memories_filter(
+            q, person_id, saved, current_user["id"]
+        )
 
         with get_connection() as connection:
             with connection.cursor() as cursor:
@@ -834,7 +1228,9 @@ def get_memories(
 
 # 5b. People in your story, with memory counts and a cover photo
 @app.get("/people")
-def get_people():
+def get_people(current_user: dict = Depends(get_current_user)):
+    user_id = current_user["id"]
+
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
@@ -843,9 +1239,12 @@ def get_people():
                     SELECT p.id, p.name, COUNT(DISTINCT mp.memory_id)
                     FROM people p
                     JOIN memory_people mp ON mp.person_id = p.id
+                    JOIN memories m ON m.id = mp.memory_id
+                    WHERE p.user_id = %s AND m.user_id = %s
                     GROUP BY p.id, p.name
                     ORDER BY lower(p.name)
-                    """
+                    """,
+                    (user_id, user_id),
                 )
 
                 rows = cursor.fetchall()
@@ -857,14 +1256,17 @@ def get_people():
                         ph.s3_key
                     FROM memory_people mp
                     JOIN memories m ON m.id = mp.memory_id
+                    JOIN people p ON p.id = mp.person_id
                     JOIN memory_photos ph ON ph.memory_id = m.id
+                    WHERE m.user_id = %s AND p.user_id = %s
                     ORDER BY
                         mp.person_id,
                         m.memory_date DESC,
                         m.id DESC,
                         ph.sort_order ASC,
                         ph.id ASC
-                    """
+                    """,
+                    (user_id, user_id),
                 )
 
                 covers = {row[0]: row[1] for row in cursor.fetchall()}
@@ -893,11 +1295,16 @@ def get_people():
 
 # 6. Retrieve a single memory with its photos
 @app.get("/memories/{memory_id}")
-def get_memory(memory_id: int):
+def get_memory(
+    memory_id: int,
+    current_user: dict = Depends(get_current_user),
+):
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
-                memory = fetch_memory_row(cursor, memory_id)
+                memory = fetch_memory_row(
+                    cursor, memory_id, current_user["id"]
+                )
 
                 if memory is None:
                     raise HTTPException(
@@ -938,7 +1345,12 @@ ALLOWED_UPDATE_FIELDS = {
 
 
 @app.patch("/memories/{memory_id}")
-def update_memory(memory_id: int, updates: MemoryUpdate):
+def update_memory(
+    memory_id: int,
+    updates: MemoryUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
     provided = updates.model_dump(exclude_unset=True)
 
     fields = {
@@ -998,12 +1410,12 @@ def update_memory(memory_id: int, updates: MemoryUpdate):
                         f"""
                         UPDATE memories
                         SET {assignments}, updated_at = CURRENT_TIMESTAMP
-                        WHERE id = %s
+                        WHERE id = %s AND user_id = %s
                         """,
-                        (*values, memory_id),
+                        (*values, memory_id, user_id),
                     )
 
-                memory = fetch_memory_row(cursor, memory_id)
+                memory = fetch_memory_row(cursor, memory_id, user_id)
 
                 if memory is None:
                     raise HTTPException(
@@ -1013,7 +1425,10 @@ def update_memory(memory_id: int, updates: MemoryUpdate):
 
                 if "people" in label_updates:
                     replace_memory_people(
-                        cursor, memory_id, label_updates["people"]
+                        cursor,
+                        memory_id,
+                        label_updates["people"],
+                        user_id,
                     )
 
                 if "feelings" in label_updates:
@@ -1022,12 +1437,20 @@ def update_memory(memory_id: int, updates: MemoryUpdate):
                         memory_id,
                         label_updates["feelings"],
                         "feeling",
+                        user_id,
                     )
 
                 if "tags" in label_updates:
                     replace_memory_tags(
-                        cursor, memory_id, label_updates["tags"], "tag"
+                        cursor,
+                        memory_id,
+                        label_updates["tags"],
+                        "tag",
+                        user_id,
                     )
+
+                if label_updates:
+                    prune_unused_labels(cursor, user_id)
 
                 photos = fetch_photo_rows(cursor, memory_id)
                 people, feelings, tags = fetch_labels(cursor, memory_id)
@@ -1056,6 +1479,7 @@ def update_memory(memory_id: int, updates: MemoryUpdate):
 def add_memory_photos(
     memory_id: int,
     photos: list[UploadFile] = File(default=[]),
+    current_user: dict = Depends(get_current_user),
 ):
     if not photos:
         raise HTTPException(
@@ -1080,7 +1504,7 @@ def add_memory_photos(
 
         with get_connection() as connection:
             with connection.cursor() as cursor:
-                memory = fetch_memory_row(cursor, memory_id)
+                memory = fetch_memory_row(cursor, memory_id, current_user["id"])
 
                 if memory is None:
                     raise HTTPException(
@@ -1150,10 +1574,24 @@ def add_memory_photos(
 
 # 9. Remove one photo from a memory
 @app.delete("/memories/{memory_id}/photos/{photo_id}")
-def delete_memory_photo(memory_id: int, photo_id: int):
+def delete_memory_photo(
+    memory_id: int,
+    photo_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
+                memory = fetch_memory_row(cursor, memory_id, user_id)
+
+                if memory is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Memory not found"
+                    )
+
                 cursor.execute(
                     """
                     SELECT s3_key
@@ -1178,7 +1616,7 @@ def delete_memory_photo(memory_id: int, photo_id: int):
                     (photo_id,),
                 )
 
-                memory = fetch_memory_row(cursor, memory_id)
+                memory = fetch_memory_row(cursor, memory_id, user_id)
                 photos = fetch_photo_rows(cursor, memory_id)
                 people, feelings, tags = fetch_labels(cursor, memory_id)
 
@@ -1206,11 +1644,16 @@ def delete_memory_photo(memory_id: int, photo_id: int):
 
 # 10. Delete a memory and its photos
 @app.delete("/memories/{memory_id}")
-def delete_memory(memory_id: int):
+def delete_memory(
+    memory_id: int,
+    current_user: dict = Depends(get_current_user),
+):
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
-                memory = fetch_memory_row(cursor, memory_id)
+                memory = fetch_memory_row(
+                    cursor, memory_id, current_user["id"]
+                )
 
                 if memory is None:
                     raise HTTPException(
@@ -1226,9 +1669,11 @@ def delete_memory(memory_id: int):
 
                 # ON DELETE CASCADE removes the memory_photos rows.
                 cursor.execute(
-                    "DELETE FROM memories WHERE id = %s",
-                    (memory_id,),
+                    "DELETE FROM memories WHERE id = %s AND user_id = %s",
+                    (memory_id, current_user["id"]),
                 )
+
+                prune_unused_labels(cursor, current_user["id"])
 
         # The database is committed; remove the objects afterwards.
         delete_uploaded_keys(s3_keys)

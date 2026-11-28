@@ -39,6 +39,7 @@ export type TabParamList = {
 };
 
 export type RootStackParamList = {
+  Auth: undefined;
   Main: undefined;
   AddMemory: undefined;
   EditMemory: {

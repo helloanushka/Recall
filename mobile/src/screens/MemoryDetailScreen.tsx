@@ -17,7 +17,7 @@ import { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
-import { API_BASE_URL } from "../config";
+import { apiRequest } from "../api/client";
 import { setMemorySaved } from "../api/memories";
 import { formatMemoryDateLong } from "../utils/formatDate";
 import type { RootStackParamList, Memory } from "../navigation/types";
@@ -44,15 +44,9 @@ export default function MemoryDetailScreen({ navigation, route }: Props) {
     setRefreshError("");
 
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/memories/${passedMemory.id}`
+      const data = await apiRequest<Memory>(
+        `/memories/${passedMemory.id}`
       );
-
-      if (!response.ok) {
-        throw new Error(`Server returned ${response.status}`);
-      }
-
-      const data = (await response.json()) as Memory;
 
       setMemory(data);
       setActivePhoto(0);

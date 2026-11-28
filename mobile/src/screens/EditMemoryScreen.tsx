@@ -19,6 +19,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
 import { API_BASE_URL } from "../config";
+import { apiRequest, getAuthToken } from "../api/client";
 import { isValidMemoryDate } from "../utils/formatDate";
 import { formatLabels, parseLabels } from "../utils/labels";
 import type {
@@ -96,11 +97,20 @@ export default function EditMemoryScreen({ navigation, route }: Props) {
         formData.append("photos", new File(asset.uri));
       });
 
+      const token = getAuthToken();
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
       const response = await expoFetch(
         `${API_BASE_URL}/memories/${original.id}/photos`,
         {
           method: "POST",
-          headers: { Accept: "application/json" },
+          headers,
           body: formData,
         }
       );
@@ -147,20 +157,10 @@ export default function EditMemoryScreen({ navigation, route }: Props) {
     setPhotoBusy(true);
 
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/memories/${original.id}/photos/${photo.id}`,
+      const data = await apiRequest<{ photos?: MemoryPhoto[] }>(
+        `/memories/${original.id}/photos/${photo.id}`,
         { method: "DELETE" }
       );
-
-      const data = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : "The server couldn't remove this photo."
-        );
-      }
 
       setPhotos(data.photos ?? []);
     } catch (error) {
@@ -196,35 +196,21 @@ export default function EditMemoryScreen({ navigation, route }: Props) {
     setSaving(true);
 
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/memories/${original.id}`,
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: JSON.stringify({
-            title: cleanTitle,
-            story: story.trim(),
-            memory_date: date,
-            location: location.trim(),
-            people: parseLabels(people),
-            feelings: parseLabels(feelings),
-            tags: parseLabels(tags),
-          }),
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : "The server couldn't update this memory."
-        );
-      }
+      await apiRequest<unknown>(`/memories/${original.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: cleanTitle,
+          story: story.trim(),
+          memory_date: date,
+          location: location.trim(),
+          people: parseLabels(people),
+          feelings: parseLabels(feelings),
+          tags: parseLabels(tags),
+        }),
+      });
 
       Alert.alert("Memory updated", "Your changes have been saved.", [
         {
@@ -263,20 +249,9 @@ export default function EditMemoryScreen({ navigation, route }: Props) {
     setSaving(true);
 
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/memories/${original.id}`,
-        { method: "DELETE" }
-      );
-
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : "The server couldn't delete this memory."
-        );
-      }
+      await apiRequest<{ message: string }>(`/memories/${original.id}`, {
+        method: "DELETE",
+      });
 
       Alert.alert("Memory deleted", "It has been removed from Recall.", [
         {

@@ -20,6 +20,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { colors } from "../theme/colors";
 import { typography } from "../theme/typography";
 import { API_BASE_URL } from "../config";
+import { getAuthToken } from "../api/client";
 import { isValidMemoryDate } from "../utils/formatDate";
 import { parseLabels } from "../utils/labels";
 import type { RootStackParamList } from "../navigation/types";
@@ -136,13 +137,20 @@ export default function AddMemoryScreen({ navigation }: Props) {
         formData.append("photos", file);
       });
 
+      const token = getAuthToken();
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
       const response = await expoFetch(
         `${API_BASE_URL}/memories/with-photos`,
         {
           method: "POST",
-          headers: {
-            Accept: "application/json",
-          },
+          headers,
           body: formData,
         }
       );

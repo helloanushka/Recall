@@ -5,4 +5,5 @@
 //
 // If your Wi-Fi changes and the app can no longer load memories, update this one
 // value and reload the app.
-export const API_BASE_URL = "http://192.168.1.8:8000";
+export const API_BASE_URL = "http://192.168.1.4:8000";
+
