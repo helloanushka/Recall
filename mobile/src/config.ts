@@ -21,7 +21,7 @@ const FALLBACK_LAN_IP = "192.168.1.9";
 // Set this to the hosted backend URL (for example
 // "https://recall-api.onrender.com") after deploying to Render.
 // While null, the app uses the local development backend.
-const HOSTED_API_BASE_URL: string | null = null;
+const HOSTED_API_BASE_URL: string | null = "https://recall-hyep.onrender.com";
 
 function getScriptURL(): string | null {
   // New Architecture (bridgeless) exposes SourceCode as a TurboModule.
