@@ -1,15 +1,10 @@
-﻿
+
 import hashlib
 import hmac
-import os
 import secrets
 import uuid
-from pathlib import Path
 from datetime import date
 
-import boto3
-import psycopg
-from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
     HTTPException,
@@ -21,11 +16,10 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from botocore.exceptions import ClientError
 
+from db_config import get_connection
+import storage
 
-# Load settings from backend/.env
-load_dotenv(Path(__file__).with_name(".env"))
 
 app = FastAPI(title="Recall API")
 
@@ -48,43 +42,7 @@ ALLOWED_IMAGE_TYPES = {
 }
 
 
-# PostgreSQL connection
-def get_connection():
-    return psycopg.connect(
-        host=os.getenv("DB_HOST"),
-        port=os.getenv("DB_PORT"),
-        dbname=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-    )
-
-
-# AWS S3 connection
-def get_s3_client():
-    region = os.getenv("AWS_REGION")
-
-    if not region:
-        raise RuntimeError("AWS_REGION is missing from backend/.env")
-
-    if not os.getenv("AWS_ACCESS_KEY_ID"):
-        raise RuntimeError("AWS_ACCESS_KEY_ID is missing from backend/.env")
-
-    if not os.getenv("AWS_SECRET_ACCESS_KEY"):
-        raise RuntimeError("AWS_SECRET_ACCESS_KEY is missing from backend/.env")
-
-    if not os.getenv("AWS_S3_BUCKET"):
-        raise RuntimeError("AWS_S3_BUCKET is missing from backend/.env")
-
-    return boto3.client("s3", region_name=region)
-
-
-def get_bucket_name():
-    bucket = os.getenv("AWS_S3_BUCKET")
-
-    if not bucket:
-        raise RuntimeError("AWS_S3_BUCKET is missing from backend/.env")
-
-    return bucket
+# Photo storage is handled by storage.py (Tigris primary, AWS S3 fallback).
 
 
 # Authentication
@@ -215,29 +173,12 @@ def user_to_response(user_row):
 
 
 # Presigned photo URLs
-# Photos stay private in S3. The app receives short-lived signed URLs instead.
-try:
-    PRESIGNED_URL_EXPIRY_SECONDS = int(
-        os.getenv("PRESIGNED_URL_EXPIRY_SECONDS", "900")
-    )
-except ValueError:
-    PRESIGNED_URL_EXPIRY_SECONDS = 900
+# Photos stay private in the bucket. The app receives short-lived signed URLs.
 
 
-def presign_photo_url(s3_client, bucket, s3_key):
+def presign_photo_url(s3_key):
     """Return a short-lived URL for a private photo, or None if signing fails."""
-    if s3_client is None or not bucket or not s3_key:
-        return None
-
-    try:
-        return s3_client.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": bucket, "Key": s3_key},
-            ExpiresIn=PRESIGNED_URL_EXPIRY_SECONDS,
-        )
-    except Exception as error:
-        print("PRESIGN PHOTO URL ERROR:", repr(error))
-        return None
+    return storage.presign_read(s3_key)
 
 
 def photo_to_response(
@@ -246,26 +187,15 @@ def photo_to_response(
     file_name,
     content_type,
     sort_order,
-    s3_client,
-    bucket,
 ):
-    """Build the public photo shape. The raw S3 key is never sent to clients."""
+    """Build the public photo shape. The raw object key is never sent to clients."""
     return {
         "id": photo_id,
-        "url": presign_photo_url(s3_client, bucket, s3_key),
+        "url": presign_photo_url(s3_key),
         "file_name": file_name,
         "content_type": content_type,
         "sort_order": sort_order,
     }
-
-
-def get_signing_context():
-    """Return (s3_client, bucket) or (None, None) without breaking the request."""
-    try:
-        return get_s3_client(), get_bucket_name()
-    except Exception as error:
-        print("S3 CLIENT ERROR (photo URLs will be null):", repr(error))
-        return None, None
 
 
 def prune_unused_labels(cursor, user_id):
@@ -334,8 +264,6 @@ def build_memory_response(
     feelings=None,
     tags=None,
 ):
-    s3, bucket = get_signing_context()
-
     return {
         "id": memory_row[0],
         "title": memory_row[1],
@@ -350,8 +278,6 @@ def build_memory_response(
                 row[2],
                 row[3],
                 row[4],
-                s3,
-                bucket,
             )
             for row in photo_rows
         ],
@@ -367,8 +293,8 @@ def validate_photo(photo):
         )
 
 
-def store_photo(s3, bucket, memory_id, photo, sort_order, cursor, uploaded_keys):
-    """Upload one photo to S3 and record it. Raises HTTPException on bad input."""
+def store_photo(memory_id, photo, sort_order, cursor, uploaded_keys):
+    """Upload one photo to storage and record it. Raises HTTPException on bad input."""
     image_bytes = photo.file.read(MAX_PHOTO_SIZE + 1)
 
     if not image_bytes:
@@ -386,11 +312,10 @@ def store_photo(s3, bucket, memory_id, photo, sort_order, cursor, uploaded_keys)
     extension = ALLOWED_IMAGE_TYPES[photo.content_type]
     s3_key = f"memories/{memory_id}/{uuid.uuid4().hex}{extension}"
 
-    s3.put_object(
-        Bucket=bucket,
-        Key=s3_key,
-        Body=image_bytes,
-        ContentType=photo.content_type,
+    storage.put_object(
+        key=s3_key,
+        body=image_bytes,
+        content_type=photo.content_type,
     )
 
     # Record the key before the insert so cleanup can remove it if the insert fails.
@@ -413,24 +338,6 @@ def store_photo(s3, bucket, memory_id, photo, sort_order, cursor, uploaded_keys)
     )
 
     return cursor.fetchone()
-
-
-def delete_uploaded_keys(keys):
-    """Best-effort S3 cleanup. Never raises."""
-    if not keys:
-        return
-
-    try:
-        s3 = get_s3_client()
-        bucket = get_bucket_name()
-
-        for key in keys:
-            try:
-                s3.delete_object(Bucket=bucket, Key=key)
-            except Exception as error:
-                print("S3 DELETE ERROR:", repr(error))
-    except Exception as error:
-        print("S3 CLIENT ERROR (cleanup skipped):", repr(error))
 
 
 def clean_names(values):
@@ -963,9 +870,6 @@ def create_memory_with_photos(
     memory_id = None
 
     try:
-        s3 = get_s3_client()
-        bucket = get_bucket_name()
-
         with get_connection() as connection:
             with connection.cursor() as cursor:
 
@@ -999,11 +903,9 @@ def create_memory_with_photos(
 
                 saved_photos = []
 
-                # Upload each selected photo to S3
+                # Upload each selected photo to storage
                 for index, photo in enumerate(photos):
                     saved_photo = store_photo(
-                        s3,
-                        bucket,
                         memory_id,
                         photo,
                         index,
@@ -1018,8 +920,6 @@ def create_memory_with_photos(
                             saved_photo[2],
                             saved_photo[3],
                             saved_photo[4],
-                            s3,
-                            bucket,
                         )
                     )
 
@@ -1045,14 +945,14 @@ def create_memory_with_photos(
 
     except HTTPException:
         # Remove uploaded files if validation or another HTTP error occurs
-        delete_uploaded_keys(uploaded_keys)
+        storage.cleanup_uploaded(uploaded_keys)
         raise
 
     except Exception as error:
         print("CREATE MEMORY WITH PHOTOS ERROR:", repr(error))
 
         # Remove uploaded files if the database operation fails
-        delete_uploaded_keys(uploaded_keys)
+        storage.cleanup_uploaded(uploaded_keys)
 
         raise HTTPException(
             status_code=500,
@@ -1177,8 +1077,6 @@ def get_memories(
                 people_by_memory = fetch_people_by_memory(cursor, memory_ids)
                 tags_by_memory = fetch_tags_by_memory(cursor, memory_ids)
 
-        s3, bucket = get_signing_context()
-
         memories = {}
         memory_order = []
 
@@ -1211,8 +1109,6 @@ def get_memories(
                         row[8],
                         row[9],
                         row[10],
-                        s3,
-                        bucket,
                     )
                 )
 
@@ -1271,16 +1167,12 @@ def get_people(current_user: dict = Depends(get_current_user)):
 
                 covers = {row[0]: row[1] for row in cursor.fetchall()}
 
-        s3, bucket = get_signing_context()
-
         return [
             {
                 "id": row[0],
                 "name": row[1],
                 "memory_count": row[2],
-                "cover_url": presign_photo_url(
-                    s3, bucket, covers.get(row[0])
-                ),
+                "cover_url": presign_photo_url(covers.get(row[0])),
             }
             for row in rows
         ]
@@ -1499,9 +1391,6 @@ def add_memory_photos(
     uploaded_keys = []
 
     try:
-        s3 = get_s3_client()
-        bucket = get_bucket_name()
-
         with get_connection() as connection:
             with connection.cursor() as cursor:
                 memory = fetch_memory_row(cursor, memory_id, current_user["id"])
@@ -1539,8 +1428,6 @@ def add_memory_photos(
 
                 for offset, photo in enumerate(photos):
                     store_photo(
-                        s3,
-                        bucket,
                         memory_id,
                         photo,
                         next_sort_order + offset,
@@ -1560,12 +1447,12 @@ def add_memory_photos(
         )
 
     except HTTPException:
-        delete_uploaded_keys(uploaded_keys)
+        storage.cleanup_uploaded(uploaded_keys)
         raise
 
     except Exception as error:
         print("ADD MEMORY PHOTOS ERROR:", repr(error))
-        delete_uploaded_keys(uploaded_keys)
+        storage.cleanup_uploaded(uploaded_keys)
         raise HTTPException(
             status_code=500,
             detail="Could not add photos to this memory."
@@ -1621,7 +1508,7 @@ def delete_memory_photo(
                 people, feelings, tags = fetch_labels(cursor, memory_id)
 
         # The database is committed; remove the object afterwards.
-        delete_uploaded_keys([s3_key])
+        storage.delete_objects([s3_key])
 
         return build_memory_response(
             memory,
@@ -1676,7 +1563,7 @@ def delete_memory(
                 prune_unused_labels(cursor, current_user["id"])
 
         # The database is committed; remove the objects afterwards.
-        delete_uploaded_keys(s3_keys)
+        storage.delete_objects(s3_keys)
 
         return {
             "message": "Memory deleted.",

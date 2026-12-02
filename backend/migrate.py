@@ -8,26 +8,12 @@ Safe to run repeatedly: files already recorded in the schema_migrations
 table are skipped.
 """
 
-import os
 from pathlib import Path
 
-import psycopg
-from dotenv import load_dotenv
+from db_config import get_connection
 
 BASE_DIR = Path(__file__).resolve().parent
 MIGRATIONS_DIR = BASE_DIR / "migrations"
-
-load_dotenv(BASE_DIR / ".env")
-
-
-def get_connection():
-    return psycopg.connect(
-        host=os.getenv("DB_HOST"),
-        port=os.getenv("DB_PORT"),
-        dbname=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-    )
 
 
 def main():
